@@ -30,7 +30,8 @@ vivid_sdk = { version = "1.5", path = "../vivid_sdk", default-features = false, 
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-crossterm = "0.29"
+# A hung-up SSH PTY must return from a timed poll so the session can shut down.
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 ffmpeg-next = "8.1"
 pipewire = { version = "0.10", features = ["v0_3_44"] }
 signal-hook = "0.4"

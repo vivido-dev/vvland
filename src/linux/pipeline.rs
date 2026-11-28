@@ -20,11 +20,11 @@ use vivid_protocol::track::{
     AudioConfiguration, KindConfiguration, TrackConfiguration, TrackMode, VideoConfiguration,
 };
 use vivid_sdk::{
-    AcceptFileDrop, CORE_CONTROL, ChannelEvent, CoordinateModel, DESKTOP_CONTENT, DESKTOP_INPUT,
-    DESKTOP_SURFACE, EncodedPacket, FILE_DROP, FileDropBindingGuard, FileDropDestination,
-    GENERIC_CONTENT, IncomingFileTransferRequest, InputLaneEvent, LIVE_MEDIA, MILESTONE_PRESENTED,
-    OBSERVABILITY, ProducerAuthentication, ProducerConfig, RequestMetadata, Session, SessionEvent,
-    SurfaceSlots, TERMINAL_SURFACE, Track, TrackSender, input_capability, recover_channel,
+    CORE_CONTROL, ChannelEvent, CoordinateModel, DESKTOP_CONTENT, DESKTOP_INPUT, DESKTOP_SURFACE,
+    EncodedPacket, FILE_DROP, FileDropBindingGuard, FileDropDestination, GENERIC_CONTENT,
+    InputLaneEvent, LIVE_MEDIA, MILESTONE_PRESENTED, OBSERVABILITY, ProducerAuthentication,
+    ProducerConfig, RequestMetadata, Session, SessionEvent, SurfaceSlots, TERMINAL_SURFACE, Track,
+    TrackSender, input_capability, recover_channel,
 };
 use zeroize::Zeroizing;
 
@@ -64,7 +64,7 @@ enum WorkerNotice {
     Fatal(String),
     AudioLost(String),
     FileDropCommitted(Box<vvreceive::CommittedFileDrop>),
-    FileDropFailed(vivid_protocol::file_drop::FileDropTuple),
+    FileDropFailed,
 }
 
 struct DesktopDropRuntime {
@@ -823,11 +823,11 @@ fn session_loop_desktop(
 ) -> io::Result<()> {
     let mut last_reported_rejections = 0_u64;
     let mut pending_drops = Vec::new();
+    let mut receiving = 0_usize;
     loop {
         if terminated.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut failed_drops = Vec::new();
         while let Ok(notice) = notices.try_recv() {
             match notice {
                 WorkerNotice::Fatal(error) => return Err(io::Error::other(error)),
@@ -838,9 +838,10 @@ fn session_loop_desktop(
                     audio.disable(&error);
                 }
                 WorkerNotice::FileDropCommitted(committed) => {
+                    receiving -= 1;
                     pending_drops.push((Instant::now(), *committed))
                 }
-                WorkerNotice::FileDropFailed(binding) => failed_drops.push(binding),
+                WorkerNotice::FileDropFailed => receiving -= 1,
             }
         }
         if let Some(status) = compositor_session.try_wait()? {
@@ -852,12 +853,6 @@ fn session_loop_desktop(
         compositor_session.input_mut().check_status()?;
 
         let mut desktop_session = lock(desktop);
-        for binding in failed_drops {
-            let _ = desktop_session.session().cancel_file_drop(
-                vivid_sdk::CancelFileDrop { binding, reason: 0 },
-                &RequestMetadata::default(),
-            );
-        }
         pending_drops.retain_mut(|(started, committed)| {
             started.elapsed() < Duration::from_secs(60)
                 && vvreceive::reconcile_committed_pending(desktop_session.session(), committed)
@@ -889,7 +884,7 @@ fn session_loop_desktop(
                     ));
                 }
                 SessionEvent::FileDropOffered(offer) => {
-                    if pending_drops.len() >= 4 {
+                    if receiving + pending_drops.len() >= 4 {
                         let _ = desktop_session.session().cancel_file_drop(
                             vivid_sdk::CancelFileDrop {
                                 binding: offer.binding,
@@ -906,49 +901,27 @@ fn session_loop_desktop(
                             .grant()
                             .ok_or_else(|| io::Error::other("file-drop grant is not active"))?
                             .maximum_record_body;
-                        let accepted = AcceptFileDrop {
-                            binding: offer.binding,
-                            transfer_id,
-                            transfer_generation: vivid_sdk::FileTransferGeneration::ONE,
-                            maximum_record_body,
-                            initial_maximum_body_bytes: 16 * 1024 * 1024,
-                            initial_maximum_records: 32,
-                        };
-                        desktop_session
-                            .session()
-                            .accept_file_drop(accepted, &RequestMetadata::default())?;
-                        let channel = desktop_session.session().open_incoming_file_transfer(
-                            IncomingFileTransferRequest {
-                                context_id: offer.binding.context_id,
-                                surface_id: offer.binding.surface_id,
-                                producer_epoch: offer.binding.producer_epoch,
-                                grant_generation: offer.binding.grant_generation,
-                                surface_generation: offer.binding.surface_generation,
-                                drop_id: offer.binding.drop_id,
-                                transfer_id,
-                                transfer_generation: vivid_sdk::FileTransferGeneration::ONE,
-                                resume_offset: 0,
-                                declared_length: offer.declared_length,
-                                maximum_record_body,
-                                maximum_body_bytes: 16 * 1024 * 1024,
-                                maximum_records: 32,
-                            },
-                        )?;
+                        let receiver = desktop_session.session().file_drop_receiver();
                         let directory = runtime.directory.try_clone()?;
                         let completion = notice_sender.clone();
                         thread::Builder::new()
                             .name("vvland-file-drop".into())
                             .spawn(move || {
-                                let binding = offer.binding;
-                                let notice =
-                                    match vvreceive::receive_accepted(channel, offer, directory) {
-                                        Ok(committed) => {
-                                            WorkerNotice::FileDropCommitted(Box::new(committed))
-                                        }
-                                        Err(_) => WorkerNotice::FileDropFailed(binding),
-                                    };
+                                let notice = match vvreceive::receive_desktop_drop(
+                                    &receiver,
+                                    offer,
+                                    transfer_id,
+                                    maximum_record_body,
+                                    directory,
+                                ) {
+                                    Ok(committed) => {
+                                        WorkerNotice::FileDropCommitted(Box::new(committed))
+                                    }
+                                    Err(_) => WorkerNotice::FileDropFailed,
+                                };
                                 let _ = completion.send(notice);
                             })?;
+                        receiving += 1;
                     }
                 }
                 _ => {}
@@ -1123,7 +1096,7 @@ fn session_loop_terminal(
                     }
                     audio.disable(&error);
                 }
-                WorkerNotice::FileDropCommitted(_) | WorkerNotice::FileDropFailed(_) => {}
+                WorkerNotice::FileDropCommitted(_) | WorkerNotice::FileDropFailed => {}
             }
         }
         if let Some(status) = compositor_session.try_wait()? {
@@ -2894,7 +2867,7 @@ fn drain_notices(
                 return Err(io::Error::other(error));
             }
             WorkerNotice::AudioLost(error) => audio.disable(&error),
-            WorkerNotice::FileDropCommitted(_) | WorkerNotice::FileDropFailed(_) => {}
+            WorkerNotice::FileDropCommitted(_) | WorkerNotice::FileDropFailed => {}
         }
     }
     Ok(())
